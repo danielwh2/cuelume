@@ -6,7 +6,7 @@
  */
 
 import type { SoundRecipe } from "../sounds/layers.js";
-import { resolveSound, type LegacySoundName, type SoundName } from "../sounds/recipes.js";
+import { createCatalog } from "../sounds/catalog.js";
 import {
   contextFrom,
   resolveEmphasis,
@@ -16,7 +16,7 @@ import {
   type InputMethod,
   type KeyRole,
 } from "../sounds/context.js";
-import { THEMES, isThemeName, type ThemeName } from "../sounds/themes.js";
+import type { Pack } from "../sounds/packs.js";
 import { createOutput, getNoise, silence, type OutputBus } from "./output.js";
 import { renderRecipe, type Part, type Played, type Voices } from "./render.js";
 
@@ -27,12 +27,13 @@ const WALK_GAP_MS = 1000;
 
 let sharedContext: AudioContext | null = null;
 let sharedBus: OutputBus | null = null;
-const voices: Voices = new Map();
-/** The latest play waiting for the context to start; earlier ones would all start at once and add up. */
-let waiting: { played: Played; part: Part; askedAt: number; render: (part: Part) => void } | null = null;
+// Invalidate scoped state without keeping temporary players alive.
+let generation = 0;
+/** Collapse repeat plays during resume independently for each player. */
+const waiting = new Map<Voices, { played: Played; part: Part; askedAt: number; render: (part: Part) => void }>();
 let enabled = true;
 let globalVolume = 1;
-let activeTheme: ThemeName = "default";
+
 
 function normalizeVolume(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value)
@@ -50,20 +51,11 @@ export function setEnabled(value: boolean): void {
   enabled = value;
   if (value) return;
   disarm();
-  held.clear();
-  voices.clear();
-  waiting = null;
-  if (sharedContext && sharedBus) silence(sharedContext, sharedBus);
+  generation++;
+  waiting.clear();
+  if (sharedContext && sharedBus) silence(sharedContext, sharedBus.live);
   // nothing left to ring out, so let go of the audio device now; otherwise the last play's end does
   if (sharedContext && sounding === 0) suspend(sharedContext);
-}
-
-/**
- * Switches the material of future playback. Sounds already playing finish as
- * they started; unknown names are ignored. Preference storage stays with the app.
- */
-export function setTheme(theme: ThemeName): void {
-  if (isThemeName(theme)) activeTheme = theme;
 }
 
 /** Sets the volume multiplier for future playback. Preference storage stays with the app. */
@@ -117,11 +109,13 @@ function onGesture(): void {
   } else void wake(context);
 }
 
-/** Plays the cue waiting on the context, if it is still fresh. */
+/** Plays each player’s latest cue if it is still fresh. */
 function flush(context: AudioContext): void {
-  const next = waiting;
-  waiting = null;
-  if (next && enabled && context.state === "running" && now() - next.askedAt <= STALE_CUE_MS) next.render(next.part);
+  if (context !== sharedContext || !enabled || context.state !== "running") return;
+  for (const next of waiting.values()) {
+    if (now() - next.askedAt <= STALE_CUE_MS) next.render(next.part);
+  }
+  waiting.clear();
 }
 
 /**
@@ -186,8 +180,8 @@ function forget(context: AudioContext): void {
   if (context !== sharedContext) return;
   sharedContext = null;
   sharedBus = null;
-  voices.clear();
-  waiting = null;
+  generation++;
+  waiting.clear();
   sounding = 0;
   suspending = false;
   clearTimeout(idleTimer);
@@ -202,7 +196,7 @@ function forget(context: AudioContext): void {
 }
 
 /** Renders a play and keeps the context running until it has been let go. */
-function render(context: AudioContext, getBus: () => OutputBus, name: SoundName, played: Played, part: Part): void {
+function render(voices: Voices, context: AudioContext, getBus: () => OutputBus, name: string, played: Played, part: Part): void {
   const ended = () => {
     // a play still ending on a forgotten context doesn't count against the fresh one
     if (context === sharedContext && --sounding === 0) idleSoon(context);
@@ -296,112 +290,164 @@ export type PlayOptions = {
   /** How long a `count` runs, in milliseconds, clamped to 300–2000. Other cues ignore it. */
   duration?: number;
   /** The material for this play only; the active theme is unchanged. Unknown names play the active theme. */
-  theme?: ThemeName;
+  theme?: string;
 };
 
-/** When each cue last played, for cadence and the walk. Page memory only; never stored. */
-const lastPlayedAt = new Map<SoundName, number>();
-/** Where each cue is in its walk. */
-const steps = new Map<SoundName, number>();
-/** Presses still waiting for their release: one per cue, or one per gesture when a binding names it. */
-const held = new Map<string, Played>();
-
-function sinceLastPlay(sound: SoundName): number {
-  const now = performance.now();
-  const since = now - (lastPlayedAt.get(sound) ?? -Infinity);
-  lastPlayedAt.set(sound, now);
-  return since;
+function isDevelopment(): boolean {
+  const meta = import.meta as ImportMeta & { env?: { DEV?: boolean } };
+  const host = globalThis as typeof globalThis & { process?: { env?: { NODE_ENV?: string } } };
+  return meta.env?.DEV ?? host.process?.env?.NODE_ENV === "development";
 }
 
-/**
- * Plays a sound immediately. Safe to call from anywhere — lazily creates
- * the shared `AudioContext` on first use, resumes it if it is suspended
- * (by the browser before any user gesture, or by cuelume once idle), and is
- * a no-op when Web Audio is unavailable (SSR, old browsers).
- */
-export function play(sound?: SoundName, options?: PlayOptions): void;
-/** @deprecated Renamed in v0.3 and removed in 1.0. See the migration table in the README. */
-export function play(sound: LegacySoundName, options?: PlayOptions): void;
-export function play(sound: SoundName | LegacySoundName = "tap", options?: PlayOptions): void {
-  playInContext(sound, options, contextFrom(options));
-}
+export function createPlayback(packs: readonly Pack[]) {
+  const { themes: catalog, registerPack, resolveSound } = createCatalog(packs);
+  let activeTheme = "default";
+  let localEnabled = true;
+  let localVolume = 1;
+  const voices: Voices = { latest: new Map(), live: new Set() };
+  let seen = generation;
 
-/** The next step of `sound`'s walk: on while repeats come quickly, back to the first after a pause. */
-function stepFor(sound: SoundName, recipe: SoundRecipe, sinceLastMs: number): number {
-  const length = recipe.walk?.length ?? 0;
-  const step = length > 0 && sinceLastMs < WALK_GAP_MS ? ((steps.get(sound) ?? -1) + 1) % length : 0;
-  steps.set(sound, step);
-  return step;
-}
+  /** When each cue last played, for cadence and the walk. Page memory only; never stored. */
+  const lastPlayedAt = new Map<string, number>();
+  /** Where each cue is in its walk. */
+  const steps = new Map<string, number>();
+  /** Presses still waiting for their release: one per cue, or one per gesture when a binding names it. */
+  const held = new Map<string, Played>();
 
-/**
- * Plays the press of a gesture that lets go later: call `release` with the
- * same cue when it lifts. For custom controls that don't use `bind()`, such as
- * a key that presses on pointerdown and lets go on pointerup.
- */
-export function press(sound: SoundName = "tap", options?: PlayOptions): void {
-  playInContext(sound, options, contextFrom(options), "press");
-}
-
-/** Lets go of the cue's last `press`. Plays nothing if that press already let go, or the theme has no release. */
-export function release(sound: SoundName = "tap"): void {
-  playInContext(sound, undefined, {}, "release");
-}
-
-/**
- * `play`, plus what a binding knows about the interaction. Internal to cuelume.
- * A binding plays the press as the gesture goes down and the release as it
- * lifts; a release with no press waiting plays nothing. `options` and
- * `interaction` are the press's: a release sounds like its press. `gesture`
- * names what is pressing, a key's code, so keys that overlap each let go of
- * their own press; without it a cue holds one press.
- */
-export function playInContext(sound: unknown, options: PlayOptions | undefined, interaction: Context, part: Part = "both", gesture?: string): void {
-  const name = resolveSound(sound);
-  if (!enabled || !name) return;
-  // blocked: this cue is dropped, but audio starts on the next gesture that counts
-  if (isBlocked()) {
-    arm();
-    return;
+  function sinceLastPlay(sound: string): number {
+    const now = performance.now();
+    const since = now - (lastPlayedAt.get(sound) ?? -Infinity);
+    lastPlayedAt.set(sound, now);
+    return since;
   }
 
-  const holding = gesture ? `${name}:${gesture}` : name;
-  let played: Played;
-  if (part === "release") {
-    const pressed = held.get(holding);
-    if (!pressed) return;
-    held.delete(holding);
-    played = pressed;
-  } else {
-    // the press before this one is over, even if this play turns out silent
-    held.delete(holding);
-    const volume = globalVolume * normalizeVolume(options?.volume, 1);
-    if (volume === 0) return;
-    const requested = options?.theme;
-    const recipe: SoundRecipe = THEMES[isThemeName(requested) ? requested : activeTheme][name];
-    const emphasis = resolveEmphasis(options?.emphasis);
-    const since = sinceLastPlay(name);
-    played = { recipe, volume, emphasis, shape: shapeFor(name, interaction, emphasis, since), step: stepFor(name, recipe, since) };
-    if (part === "press") held.set(holding, played);
+  /**
+   * Plays a sound immediately. Safe to call from anywhere — lazily creates
+   * the shared `AudioContext` on first use, resumes it if it is suspended
+   * (by the browser before any user gesture, or by cuelume once idle), and is
+   * a no-op when Web Audio is unavailable (SSR, old browsers).
+   */
+  function play(sound: string = "tap", options?: PlayOptions): void {
+    playInContext(sound, options, contextFrom(options));
   }
 
-  const context = getAudioContext();
-  if (!context) return;
-  // ponytail: bus built lazily inside render, only once a layer will actually sound
-  const getBus = () => (sharedBus ??= createOutput(context));
-
-  // a context about to suspend is resumed first, not rendered into
-  if (ready(context)) {
-    render(context, getBus, name, played, part);
-  } else {
-    // Every play still asks to resume (inside its own gesture), but only the latest one sounds when
-    // the context starts: each waiting play would otherwise start at the same instant and add up.
-    // A release joins its own waiting press into the whole cue; it never replaces another cue.
-    if (part !== "release" || !waiting)
-      waiting = { played, part, askedAt: now(), render: (as) => render(context, getBus, name, played, as) };
-    else if (waiting.played === played && waiting.part === "press") waiting.part = "both";
-    void wake(context);
-    // off a gesture's call stack resume() can stay pending: the next gesture that counts starts it
-    arm();
+  /** The next step of `sound`'s walk: on while repeats come quickly, back to the first after a pause. */
+  function stepFor(sound: string, recipe: SoundRecipe, sinceLastMs: number): number {
+    const length = recipe.walk?.length ?? 0;
+    const step = length > 0 && sinceLastMs < WALK_GAP_MS ? ((steps.get(sound) ?? -1) + 1) % length : 0;
+    steps.set(sound, step);
+    return step;
   }
+
+  /**
+   * Plays the press of a gesture that lets go later: call `release` with the
+   * same cue when it lifts. For custom controls that don't use `bind()`, such as
+   * a key that presses on pointerdown and lets go on pointerup.
+   */
+  function press(sound: string = "tap", options?: PlayOptions): void {
+    playInContext(sound, options, contextFrom(options), "press");
+  }
+
+  /** Lets go of the cue's last `press`. Plays nothing if that press already let go, or the theme has no release. */
+  function release(sound: string = "tap"): void {
+    playInContext(sound, undefined, {}, "release");
+  }
+
+  /**
+   * `play`, plus what a binding knows about the interaction. Internal to cuelume.
+   * A binding plays the press as the gesture goes down and the release as it
+   * lifts; a release with no press waiting plays nothing. `options` and
+   * `interaction` are the press's: a release sounds like its press. `gesture`
+   * names what is pressing, a key's code, so keys that overlap each let go of
+   * their own press; without it a cue holds one press.
+   */
+  function playInContext(sound: unknown, options: PlayOptions | undefined, interaction: Context, part: Part = "both", gesture?: string): void {
+    const name = resolveSound(sound);
+    if (!enabled || !localEnabled || !name) return;
+    if (sharedContext?.state === "closed") forget(sharedContext);
+    if (seen !== generation) {
+      voices.latest.clear();
+      voices.live.clear();
+      held.clear();
+      seen = generation;
+    }
+    // blocked: this cue is dropped, but audio starts on the next gesture that counts
+    if (isBlocked()) {
+      arm();
+      return;
+    }
+
+    const holding = gesture ? JSON.stringify([name, gesture]) : `cue:${name}`;
+    let played: Played;
+    if (part === "release") {
+      const pressed = held.get(holding);
+      if (!pressed) return;
+      held.delete(holding);
+      played = pressed;
+    } else {
+      // the press before this one is over, even if this play turns out silent
+      held.delete(holding);
+      const volume = globalVolume * localVolume * normalizeVolume(options?.volume, 1);
+      if (volume === 0) return;
+      const requested = options?.theme;
+      const theme = requested && catalog.has(requested) ? requested : activeTheme;
+      const recipes = catalog.get(theme)!;
+      if (!Object.prototype.hasOwnProperty.call(recipes, name)) {
+        if (isDevelopment()) console.warn(`Cuelume: theme "${theme}" has no cue "${name}"`);
+        return;
+      }
+      const recipe = recipes[name];
+      const emphasis = resolveEmphasis(options?.emphasis);
+      const since = sinceLastPlay(name);
+      played = { recipe, volume, emphasis, shape: shapeFor(name, interaction, emphasis, since), step: stepFor(name, recipe, since) };
+      if (part === "press") held.set(holding, played);
+    }
+
+    const context = getAudioContext();
+    if (!context) return;
+    // ponytail: bus built lazily inside render, only once a layer will actually sound
+    const getBus = () => (sharedBus ??= createOutput(context));
+
+    const start = (as: Part) => render(voices, context, getBus, name, played, as);
+
+    // a context about to suspend is resumed first, not rendered into
+    if (ready(context)) {
+      start(part);
+    } else {
+      // Every play still asks to resume (inside its own gesture), but only the latest per player sounds when
+      // the context starts: each waiting play would otherwise start at the same instant and add up.
+      // A release joins its own waiting press into the whole cue; it never replaces another cue.
+      const pending = waiting.get(voices);
+      if (part !== "release" || !pending) {
+        waiting.set(voices, { played, part, askedAt: now(), render: start });
+      } else if (pending.played === played && pending.part === "press") {
+        pending.part = "both";
+      }
+      void wake(context);
+      // off a gesture's call stack resume() can stay pending: the next gesture that counts starts it
+      arm();
+    }
+  }
+
+  function setTheme(theme: string): void {
+    if (catalog.has(theme)) activeTheme = theme;
+  }
+
+  return {
+    play, press, release, playInContext, setTheme, unlock, registerPack, resolveSound,
+    setVolume(value: number) {
+      localVolume = normalizeVolume(value, localVolume);
+    },
+    setEnabled(value: boolean) {
+      if (typeof value !== "boolean") return;
+      localEnabled = value;
+      if (value) return;
+      held.clear();
+      voices.latest.clear();
+      waiting.delete(voices);
+      if (sharedContext && seen === generation) silence(sharedContext, voices.live);
+    },
+  };
 }
+
+export const { play, press, release, playInContext, setTheme, registerPack, resolveSound } = createPlayback([]);

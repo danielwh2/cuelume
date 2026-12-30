@@ -35,7 +35,11 @@
       "types": "./dist/sounds/themes.d.ts",
       "import": "./dist/sounds/themes.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./authoring": {
+      "types": "./dist/authoring.d.ts",
+      "import": "./dist/authoring.js"
+    }
   },
   "files": [
     "dist"

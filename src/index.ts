@@ -16,11 +16,26 @@
  *   release("tap"); // pointerup
  */
 
-export type { SoundName } from "./sounds/recipes.js";
+import * as engine from "./audio/engine.js";
+import { createBind } from "./interactions/bind.js";
+import type { Pack } from "./sounds/packs.js";
+import type { GlobalPlayer, Player } from "./types.js";
+
+export type { Player, PackRegistry, SoundName, PlayOptions, ThemeName } from "./types.js";
 export type { Emphasis } from "./sounds/context.js";
-export type { PlayOptions } from "./audio/engine.js";
-export type { ThemeName } from "./sounds/themes.js";
 export { themes } from "./sounds/themes.js";
 export { sounds } from "./sounds/recipes.js";
-export { play, press, release, setEnabled, setTheme, setVolume, unlock } from "./audio/engine.js";
-export { bind } from "./interactions/bind.js";
+export { registerPack, setEnabled, setVolume, unlock } from "./audio/engine.js";
+
+export const play: GlobalPlayer["play"] = engine.play;
+export const press: GlobalPlayer["press"] = engine.press;
+export const release: GlobalPlayer["release"] = engine.release;
+export const setTheme: GlobalPlayer["setTheme"] = engine.setTheme;
+export const bind = createBind(engine.playInContext, engine.resolveSound);
+
+/** A local catalog and local controls sharing the page's audio context and master controls. */
+export function createPlayer<const P extends readonly Pack[]>(packs: P): Player<P[number]> {
+  const { play, press, release, setTheme, setEnabled, setVolume, unlock, playInContext, resolveSound } =
+    engine.createPlayback(packs);
+  return { play, press, release, setTheme, setEnabled, setVolume, unlock, bind: createBind(playInContext, resolveSound) };
+}

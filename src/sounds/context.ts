@@ -10,7 +10,6 @@
  */
 
 import type { SoundLayer } from "./layers.js";
-import type { SoundName } from "./recipes.js";
 
 export type Emphasis = "subtle" | "normal" | "strong";
 export type InputMethod = "mouse" | "touch" | "pen" | "keyboard";
@@ -56,7 +55,7 @@ const DIRECTION_STEP = 0.05;
 /** Repeats closer than FAST_MS play fully lightened; slower than SLOW_MS, not at all. */
 const FAST_MS = 70;
 const SLOW_MS = 220;
-const CADENCE_CUES: ReadonlySet<SoundName> = new Set(["type", "select", "tap", "toggle", "navigate"]);
+const CADENCE_CUES: ReadonlySet<string> = new Set(["type", "select", "tap", "toggle", "navigate"]);
 
 /** `count` is written at COUNT_MS; `duration` stretches it within these bounds. */
 const COUNT_MS = 800;
@@ -64,7 +63,7 @@ const COUNT_MIN_MS = 300;
 const COUNT_MAX_MS = 2000;
 
 /** Going back plays these cues' glides backwards, so they fall. */
-const REVERSIBLE: ReadonlySet<SoundName> = new Set(["navigate", "toggle", "count"]);
+const REVERSIBLE: ReadonlySet<string> = new Set(["navigate", "toggle", "count"]);
 
 /** The layers an emphasis plays: subtle strips ornament, strong adds its own layer. */
 export function arrangement(layers: SoundLayer[], emphasis: Emphasis): SoundLayer[] {
@@ -104,7 +103,7 @@ function cadence(sinceLastMs: number): Partial<Shape> {
 }
 
 /** The combined shape for one play of `sound`. */
-export function shapeFor(sound: SoundName, context: Context, emphasis: Emphasis, sinceLastMs: number): Shape {
+export function shapeFor(sound: string, context: Context, emphasis: Emphasis, sinceLastMs: number): Shape {
   const parts = [EMPHASIS[emphasis]];
   if (CADENCE_CUES.has(sound)) parts.push(cadence(sinceLastMs));
   if (sound === "type" && context.key) parts.push(KEYS[context.key]);

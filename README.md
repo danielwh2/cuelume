@@ -237,6 +237,116 @@ play("select", { theme: "bubble" }); // one playful moment; the theme stays defa
 
 `press` is modelled on the trackpad and keycap sounds in DawoodUI's Artasaka preview.
 
+## Sound packs
+
+A pack is a selectable theme. It can replace built-in cues, introduce new
+ones, or both. Import a pack from another package or write one locally.
+
+```ts
+import { definePack, combinePacks, contact, knock } from "cuelume/authoring";
+
+export const wood = definePack({
+  name: "wood",
+  extends: "mech",
+  sounds: {
+    tap: { masterGain: 0.8, layers: [contact(2200, 0.04), knock(380, 0.035, 0.08)] },
+  },
+});
+
+export const chat = definePack({
+  name: "chat",
+  sounds: {
+    messageSent: {
+      masterGain: 0.7,
+      layers: [knock(660, 0.06, 0.05), knock(880, 0.08, 0.04, { offset: 0.05 })],
+    },
+  },
+});
+
+export const mySpecialTheme = combinePacks("mySpecialTheme", [wood, chat]);
+```
+
+`extends` accepts a built-in name or one imported pack. It defaults to
+`"default"`. Parents need no separate registration. A combination starts
+with the first pack's complete palette. Later packs contribute only the cues
+they define directly, with the last definition winning. Here `mySpecialTheme` keeps
+Mech's other cues. Used as an overlay in `combinePacks("anotherTheme", ["bubble", mySpecialTheme])`,
+it contributes only `tap` and `messageSent`. Built-ins define all fourteen cues.
+
+### Scoped playback
+
+```ts
+import { createPlayer } from "cuelume";
+import { mySpecialTheme } from "./packs.js";
+
+const widget = createPlayer([mySpecialTheme]);
+widget.setTheme("mySpecialTheme");
+widget.play("messageSent");
+widget.setVolume(0.6);
+const unbind = widget.bind(document.querySelector("#chat")!);
+// Call unbind() when the widget unmounts.
+```
+
+```html
+<section id="chat" data-cuelume-theme="mySpecialTheme">
+  <button data-cuelume-tap="messageSent">Send</button>
+</section>
+```
+
+Each player starts on `default` and knows the built-ins and its own packs.
+TypeScript infers these names. Players share one audio context. Global mute
+wins, and global, player and per-play volumes multiply. A player's own
+`setEnabled(false)` silences just that player. It also has `unlock`, `press`
+and `release`. A release keeps the recipe chosen for its press.
+
+If you call `bind()` for the whole page and `widget.bind(...)` for the chat,
+only the chat widget handles clicks on **Send**. If the widget knows
+`messageSent` but its selected theme leaves it out, the click stays silent.
+The page won’t play a backup sound. In development, Cuelume logs a warning
+(`import.meta.env.DEV` or `NODE_ENV=development`).
+
+To use a different player for the same chat section, call `unbind()` first.
+
+### Global playback
+
+```ts
+import { registerPack, play, setTheme } from "cuelume";
+import { mySpecialTheme } from "./packs.js";
+
+// TypeScript only. Declare each globally registered pack once in your app.
+declare module "cuelume" {
+  interface PackRegistry { mySpecialTheme: typeof mySpecialTheme }
+}
+
+registerPack(mySpecialTheme);
+setTheme("mySpecialTheme");
+play("messageSent");
+play("tap", { theme: "mech" });
+```
+
+Registration lasts for the app's lifetime. Registering the same object again
+is safe. Different packs sharing a name in one catalog throw. Built-in theme
+names and legacy cue aliases are reserved. The exported `themes`, `sounds`
+and `cuelume/themes` tooling data continue to describe the built-ins.
+
+### Publishing a pack
+
+Use `cuelume` as a peer dependency and leave its imports external when bundling,
+so the app and pack use the same Cuelume instance. Export the inferred pack
+and its TypeScript declarations to preserve literal names. Include synthesized
+recipes only. Audio files are unsupported.
+
+`cuelume/authoring` exports `Pack`, `SoundRecipe`, `SoundLayer`, `ToneLayer`,
+`NoiseLayer` and `Variation`. Compose raw layers with helpers such as `struck`,
+`click`, `ring`, `air`, `thud` and `note`. Spread helpers that return arrays
+into `layers`. For example, `struck(440, 0.12, 0.04, BAR)` produces a bright
+bar strike. Substitute `MALLET` for a rounder tone. Set `filterQ: FLAT_Q` on
+a low-pass noise layer for a flat response or `room: LANDED` on a recipe
+to double its room send. Use seconds for timings and Hz for frequencies. `definePack`
+copies and validates recipes once, reporting the pack, cue and invalid field.
+The helpers follow Cuelume's package version. Incompatible signatures and
+deliberate, perceptible changes to their sonic character are breaking changes.
+
 ## Sound settings
 
 Cuelume starts enabled at full volume and never reads or writes storage. Your app owns the controls, labels, and persistence:

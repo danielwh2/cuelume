@@ -35,10 +35,9 @@
  * beyond the page's memory.
  */
 
-import { playInContext, type Part } from "../audio/engine.js";
+import type { playInContext, Part } from "../audio/engine.js";
 import type { Context, Emphasis, InputMethod, KeyRole } from "../sounds/context.js";
-import { resolveSound, type SoundName } from "../sounds/recipes.js";
-import type { ThemeName } from "../sounds/themes.js";
+import type { SoundName } from "../sounds/recipes.js";
 
 const HOVER_GAP_MS = 150;
 /** Hand jitter during a click moves less than this. */
@@ -59,46 +58,27 @@ const CLICK_CUES: Record<string, SoundName> = {
 };
 const CLICK_SELECTOR = Object.keys(CLICK_CUES).map((attr) => `[${attr}]`).join();
 
+type Player = {
+  playInContext: typeof playInContext;
+  resolveSound: (value: unknown) => string | null;
+};
+
 /** Each bound root: how many callers hold it, and the signal that removes its listeners. */
-const bound = new WeakMap<ParentNode, { holders: number; listeners: AbortController }>();
-const handledEvents = new WeakSet<Event>();
-const lastPlayed = { hover: -Infinity, type: -Infinity };
+const bound = new WeakMap<EventTarget, { player: Player; holders: number; listeners: AbortController }>();
+
+/** Capture visits ancestors first. Only the nearest bound root gets to interpret the event. */
+function owns(root: ParentNode, event: Event): boolean {
+  for (const node of event.composedPath()) {
+    if (node === root) break;
+    if (bound.has(node)) return false;
+  }
+  return true;
+}
+
 /** The last selected index per select group, so the next pick knows which way it moved. */
 const lastSelected = new WeakMap<Element, number>();
-/** The element a pointer pressed, waiting for its click to let go. */
-let pressed: Element | null = null;
-/** Keys whose keydown played `type`, waiting for their keyup. By code: lifting Shift first renames a key, "A" to "a". */
-const typed = new Set<string>();
-
-// Browsers re-dispatch pointerenter when the DOM changes under a still cursor: an SPA navigation
-// after a click or Enter, or a scroll. They never synthesize pointermove, so a real hover comes
-// with movement. Hover stays disarmed after those until the mouse has travelled HOVER_REARM_PX.
-let hoverArmed = true;
-let armPoint: [number, number] | null = null;
-let lastPointer: [number, number] | null = null;
-
-function disarmHover(): void {
-  hoverArmed = false;
-  armPoint = lastPointer;
-}
-
-function rearmHover(event: PointerEvent): void {
-  if (event.pointerType !== "mouse") return;
-  lastPointer = [event.clientX, event.clientY];
-  if (hoverArmed) return;
-  // disarmed before the mouse had been seen: this move only says where it is
-  armPoint ??= lastPointer;
-  if (Math.hypot(lastPointer[0] - armPoint[0], lastPointer[1] - armPoint[1]) > HOVER_REARM_PX) hoverArmed = true;
-}
-
-type Match = [element: HTMLElement, attr: string, fallback: SoundName, context?: Context, part?: Part] | null;
-
-function throttled(kind: keyof typeof lastPlayed, gapMs: number): boolean {
-  const now = performance.now();
-  if (now - lastPlayed[kind] < gapMs) return true;
-  lastPlayed[kind] = now;
-  return false;
-}
+type Target = [element: HTMLElement, attr: string, fallback: SoundName];
+type Match = [...Target, context?: Context, part?: Part] | null;
 
 function isMouse(event: PointerEvent): boolean {
   return (
@@ -191,47 +171,30 @@ function isTypingKey(event: KeyboardEvent, field: HTMLElement): boolean {
   return event.key.length === 1;
 }
 
-function match(root: ParentNode, event: Event, attr: string, fallback: SoundName): Match {
+function match(root: ParentNode, event: Event, attr: string, fallback: SoundName): Target | null {
   if (!(event.target instanceof Element)) return null;
   const element = event.target.closest<HTMLElement>(`[${attr}]`);
   return element && (root as Node).contains(element) ? [element, attr, fallback] : null;
 }
 
-function listen(root: ParentNode, signal: AbortSignal, eventName: string, find: (event: Event) => Match): void {
-  (root as EventTarget).addEventListener(
-    eventName,
-    (event) => {
-      if (handledEvents.has(event)) return;
-      const found = find(event);
-      if (!found) return;
-      handledEvents.add(event);
-      const [element, attr, fallback, context = {}, part] = found;
-      const emphasis = element.closest("[data-cuelume-emphasis]")?.getAttribute("data-cuelume-emphasis");
-      const theme = element.closest("[data-cuelume-theme]")?.getAttribute("data-cuelume-theme");
-      playInContext(
-        resolveSound(element.getAttribute(attr)) ?? fallback,
-        { emphasis: emphasis as Emphasis, theme: theme as ThemeName },
-        context,
-        part,
-        // a key holds its own press, so keys that overlap each let go; a pointer has no code
-        (event as KeyboardEvent).code,
-      );
-    },
-    { capture: true, signal },
-  );
-}
-
 /**
  * Delegates `data-cuelume-*` interactions under `root` (default: the whole
- * document). Safe during SSR and safe to call repeatedly for the same root.
+ * document). Idempotent per player and root. A second player must bind
+ * a different root or wait for the first player to unbind.
  *
  * Returns its undo, for a component that unmounts or a module that hot
  * reloads. A root stays bound until every caller that bound it has let go.
  */
-export function bind(root?: ParentNode): () => void {
+export function createBind(playInContext: Player["playInContext"], resolveSound: Player["resolveSound"]) {
+  const player = { playInContext, resolveSound };
+  return (root?: ParentNode) => bindRoot(player, root);
+}
+
+function bindRoot(player: Player, root?: ParentNode): () => void {
   if (typeof document === "undefined") return () => {};
   const scope = root ?? document;
-  const binding = bound.get(scope) ?? { holders: 0, listeners: new AbortController() };
+  const binding = bound.get(scope) ?? { player, holders: 0, listeners: new AbortController() };
+  if (binding.player !== player) throw new Error("This root is already bound to another Cuelume player");
   let holding = true;
   const unbind = () => {
     if (!holding) return;
@@ -243,6 +206,63 @@ export function bind(root?: ParentNode): () => void {
   if (binding.holders++ > 0) return unbind;
   bound.set(scope, binding);
   const { signal } = binding.listeners;
+
+  const lastPlayed = { hover: -Infinity, type: -Infinity };
+  /** The element a pointer pressed, waiting for its click to let go. */
+  let pressed: Element | null = null;
+  /** Keys whose keydown played `type`, waiting for their keyup. By code: lifting Shift first renames a key, "A" to "a". */
+  const typed = new Set<string>();
+
+  // Browsers re-dispatch pointerenter when the DOM changes under a still cursor: an SPA navigation
+  // after a click or Enter, or a scroll. They never synthesize pointermove, so a real hover comes
+  // with movement. Hover stays disarmed after those until the mouse has travelled HOVER_REARM_PX.
+  let hoverArmed = true;
+  let armPoint: [number, number] | null = null;
+  let lastPointer: [number, number] | null = null;
+
+  function disarmHover(): void {
+    hoverArmed = false;
+    armPoint = lastPointer;
+  }
+
+  function rearmHover(event: PointerEvent): void {
+    if (event.pointerType !== "mouse") return;
+    lastPointer = [event.clientX, event.clientY];
+    if (hoverArmed) return;
+    // disarmed before the mouse had been seen: this move only says where it is
+    armPoint ??= lastPointer;
+    if (Math.hypot(lastPointer[0] - armPoint[0], lastPointer[1] - armPoint[1]) > HOVER_REARM_PX) hoverArmed = true;
+  }
+
+  function throttled(kind: keyof typeof lastPlayed, gapMs: number): boolean {
+    const now = performance.now();
+    if (now - lastPlayed[kind] < gapMs) return true;
+    lastPlayed[kind] = now;
+    return false;
+  }
+
+  function listen(eventName: string, find: (event: Event) => Match): void {
+    scope.addEventListener(
+      eventName,
+      (event) => {
+        if (!owns(scope, event)) return;
+        const found = find(event);
+        if (!found) return;
+        const [element, attr, fallback, context = {}, part] = found;
+        const emphasis = element.closest("[data-cuelume-emphasis]")?.getAttribute("data-cuelume-emphasis");
+        const theme = element.closest("[data-cuelume-theme]")?.getAttribute("data-cuelume-theme");
+        player.playInContext(
+          player.resolveSound(element.getAttribute(attr)) ?? fallback,
+          { emphasis: emphasis as Emphasis, theme: theme ?? undefined },
+          context,
+          part,
+          // a key holds its own press, so keys that overlap each let go; a pointer has no code
+          (event as KeyboardEvent).code,
+        );
+      },
+      { capture: true, signal },
+    );
+  }
 
   /** The marked element an event activates, its attribute, and the control inside a marked label. */
   const clicked = (event: Event) => {
@@ -258,9 +278,10 @@ export function bind(root?: ParentNode): () => void {
     return { element, attr, inside };
   };
   const direction = (element: HTMLElement, attr: string, inside: HTMLElement | null, beforeClick: boolean) =>
-attr === "data-cuelume-select" ? siblingDirection(element, !beforeClick) : attr === "data-cuelume-toggle" ? switched(inside ?? element, beforeClick) : undefined;
+    attr === "data-cuelume-select" ? siblingDirection(element, !beforeClick) :
+    attr === "data-cuelume-toggle" ? switched(inside ?? element, beforeClick) : undefined;
 
-  listen(scope, signal, "click", (event) => {
+  listen("click", (event) => {
     const found = clicked(event);
     if (!found) return null;
     const { element, attr, inside } = found;
@@ -276,7 +297,7 @@ attr === "data-cuelume-select" ? siblingDirection(element, !beforeClick) : attr 
     return [element, attr, CLICK_CUES[attr], { input: inputMethod(event), direction: direction(element, attr, inside, false) }];
   });
 
-  listen(scope, signal, "pointerdown", (event) => {
+  listen("pointerdown", (event) => {
     // a press abandoned without a click or a cancel is over once another pointer goes down
     pressed = null;
     const { pointerType, button, clientX, clientY } = event as PointerEvent;
@@ -294,19 +315,21 @@ attr === "data-cuelume-select" ? siblingDirection(element, !beforeClick) : attr 
       return [element, attr, CLICK_CUES[attr], { input: "mouse", direction: direction(element, attr, inside, true) }, "press"];
     }
     const legacy = match(scope, event, "data-cuelume-press", "tap");
-    return legacy && [legacy[0], legacy[1], legacy[2], { input: inputMethod(event) }];
+    return legacy && [...legacy, { input: inputMethod(event) }];
   });
 
-  (scope as EventTarget).addEventListener("pointercancel", () => (pressed = null), { capture: true, signal });
+  scope.addEventListener("pointercancel", (event) => {
+    if (owns(scope, event)) pressed = null;
+  }, { capture: true, signal });
 
-  listen(scope, signal, "change", (event) => {
+  listen("change", (event) => {
     const found = match(scope, event, "data-cuelume-select", "select");
     if (!found || !isNativeControl(found[0])) return null;
-    const [element, attr, fallback] = found;
-    return [element, attr, fallback, { direction: moved(element, (element as HTMLSelectElement).selectedIndex) }];
+    const [element] = found;
+    return [...found, { direction: moved(element, (element as HTMLSelectElement).selectedIndex) }];
   });
 
-  listen(scope, signal, "keydown", (event) => {
+  listen("keydown", (event) => {
     // a press abandoned without a click or a cancel is over once a key goes down
     pressed = null;
     if (ACTIVATING_KEYS.has((event as KeyboardEvent).key)) disarmHover();
@@ -315,18 +338,17 @@ attr === "data-cuelume-select" ? siblingDirection(element, !beforeClick) : attr 
     const key = event as KeyboardEvent;
     if (!isTypingKey(key, found[0]) || throttled("type", TYPE_GAP_MS)) return null;
     typed.add(key.code);
-    const [element, attr, fallback] = found;
-    return [element, attr, fallback, { key: keyRole(key.key) }, "press"];
+    return [...found, { key: keyRole(key.key) }, "press"];
   });
 
-  listen(scope, signal, "keyup", (event) => {
+  listen("keyup", (event) => {
     // the key is done wherever it lifts, even if focus left the field
     if (!typed.delete((event as KeyboardEvent).code)) return null;
     const found = match(scope, event, "data-cuelume-type", "type");
-    return found && found[0] === event.target ? [found[0], found[1], found[2], {}, "release"] : null;
+    return found && found[0] === event.target ? [...found, {}, "release"] : null;
   });
 
-  listen(scope, signal, "pointerenter", (event) => {
+  listen("pointerenter", (event) => {
     const found = match(scope, event, "data-cuelume-hover", "select");
     if (!found || !isMouse(event as PointerEvent) || !hoverArmed) return null;
     const relatedTarget = (event as PointerEvent).relatedTarget;
@@ -334,14 +356,18 @@ attr === "data-cuelume-select" ? siblingDirection(element, !beforeClick) : attr 
     return throttled("hover", HOVER_GAP_MS) ? null : found;
   });
 
-  listen(scope, signal, "pointerup", (event) => {
+  listen("pointerup", (event) => {
     const found = match(scope, event, "data-cuelume-release", "tap");
     return found && !found[0].hasAttribute("data-cuelume-press") ? found : null;
   });
 
   const passive = { capture: true, passive: true, signal };
-  (scope as EventTarget).addEventListener("pointermove", (event) => rearmHover(event as PointerEvent), passive);
-  (scope as EventTarget).addEventListener("scroll", disarmHover, passive);
+  scope.addEventListener("pointermove", (event) => {
+    if (owns(scope, event)) rearmHover(event as PointerEvent);
+  }, passive);
+  scope.addEventListener("scroll", (event) => {
+    if (owns(scope, event)) disarmHover();
+  }, passive);
 
   return unbind;
 }

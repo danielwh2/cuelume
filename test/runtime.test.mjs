@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { audioParam, recordingContext, waveShaper } from "./recording.mjs";
 
 const originals = new Map();
 
@@ -18,95 +19,6 @@ function restoreGlobals() {
 
 // every play starts this far ahead of the context clock
 const { PLAYBACK_LEAD: LEAD } = await import("../dist/audio/render.js");
-
-const audioParam = () => ({
-  value: 0,
-  ramps: [],
-  rampTimes: [],
-  setValueAtTime(value, time) {
-    this.value = value;
-    this.setAt = time;
-  },
-  exponentialRampToValueAtTime(value, time) {
-    this.ramps.push(value);
-    this.rampTimes.push(time);
-  },
-  linearRampToValueAtTime(value, time) {
-    this.swell = value;
-    this.swellAt = time;
-  },
-  setTargetAtTime(target, time, constant) {
-    this.target = target;
-    this.fallAt = time;
-    this.fall = constant;
-  },
-  cancelScheduledValues() {
-    this.ramps.length = 0;
-    this.rampTimes.length = 0;
-  },
-});
-
-function waveShaper(node) {
-  return Object.assign(node, { curve: null, oversample: "none" });
-}
-
-// A Web Audio stand-in that records when each source starts and stops, and every pitch that glides.
-function recordingContext() {
-  const log = { sources: [], pitched: [], delays: [] };
-  class Node {
-    connect(destination) {
-      return destination;
-    }
-    disconnect() {}
-  }
-  const source = (extra) => {
-    const node = Object.assign(new Node(), extra, {
-      start(at) {
-        node.at = at;
-      },
-      stop(at) {
-        node.end = at;
-      },
-    });
-    log.sources.push(node);
-    return node;
-  };
-  class Context {
-    state = "running";
-    currentTime = 0;
-    sampleRate = 1;
-    destination = new Node();
-    createGain() {
-      return Object.assign(new Node(), { gain: audioParam() });
-    }
-    createConvolver() {
-      return Object.assign(new Node(), { buffer: null, normalize: true });
-    }
-    createWaveShaper() {
-      return waveShaper(new Node());
-    }
-    createDelay() {
-      return Object.assign(new Node(), { delayTime: audioParam() });
-    }
-    createBuffer() {
-      return { getChannelData: () => new Float32Array(1) };
-    }
-    createOscillator() {
-      const frequency = audioParam();
-      log.pitched.push(frequency);
-      return source({ frequency, detune: audioParam() });
-    }
-    createBufferSource() {
-      return source({ buffer: null });
-    }
-    createBiquadFilter() {
-      const frequency = audioParam();
-      log.pitched.push(frequency);
-      return Object.assign(new Node(), { frequency, Q: audioParam() });
-    }
-  }
-  return { Context, log };
-}
 
 // How far one play can move a layer's pitch or filter from its recipe: the strike's pitch, and for
 // noise the strike's force too (a harder strike is brighter), or for a tone a little mode jitter.
@@ -1222,7 +1134,9 @@ test("binding is delegated, dynamic, idempotent, and plays one cue per action", 
       options?.signal?.addEventListener("abort", () => listeners.splice(listeners.indexOf(listener), 1));
     }
     emit(type, target = this, options = {}) {
-      const event = { target, relatedTarget: null, pointerType: "mouse", key: "a", ...options };
+      const path = [];
+      for (let node = target; node; node = node.parent) path.push(node);
+      const event = { target, composedPath: () => path, relatedTarget: null, pointerType: "mouse", key: "a", ...options };
       for (const listener of this.listeners.get(type) ?? []) listener(event);
     }
     setAttribute(name, value = "") {
@@ -1272,7 +1186,7 @@ test("binding is delegated, dynamic, idempotent, and plays one cue per action", 
   });
 
   const root = new FakeElement();
-  const { bind } = await import(`../dist/interactions/bind.js?binding=${Date.now()}`);
+  const { bind } = await import("cuelume");
   const { setEnabled } = await import("../dist/audio/engine.js");
   bind(root);
   bind(root);
@@ -1678,6 +1592,45 @@ test("binding is delegated, dynamic, idempotent, and plays one cue per action", 
   played(1, () => root.emit("keydown", keys, { key: "d", code: "KeyD" }));
   played(0, () => root.emit("keyup", root, { key: "d", code: "KeyD" }));
   played(0, () => root.emit("keyup", keys, { key: "d", code: "KeyD" }));
+
+  // Capture visits the outer listener first. A bound subtree owns its interactions
+  // even if its own listeners find nothing to play.
+  const wrapper = new FakeElement(root, "DIV", { "data-cuelume-tap": "" });
+  const widget = new FakeElement(wrapper);
+  const target = new FakeElement(widget, "BUTTON");
+  const click = () => {
+    const path = [target, widget, wrapper, root];
+    const event = { target, composedPath: () => path };
+    for (const node of [...path].reverse()) {
+      for (const listener of node.listeners.get("click") ?? []) listener(event);
+    }
+  };
+  const unbind = bind(widget);
+  played(0, click);
+  unbind();
+  played(1, click);
+
+  const { createPlayer } = await import("cuelume");
+  const { definePack, knock } = await import("cuelume/authoring");
+  const pack = definePack({
+    name: "widget",
+    sounds: {
+      messageSent: { masterGain: 0.137, layers: [knock(300, 0.02, 0.1)], release: [knock(400, 0.01, 0.1)] },
+    },
+  });
+  const player = createPlayer([pack]);
+  const detach = player.bind(widget);
+  assert.throws(() => bind(widget), /player/);
+  target.setAttribute("data-cuelume-tap", "messageSent");
+  player.setTheme("default");
+  played(0, click); // known to the player but missing from its selected theme
+  widget.setAttribute("data-cuelume-theme", "widget");
+  assert.equal(played(1, click), 0.137);
+  played(1, () => widget.emit("pointerdown", target));
+  widget.removeAttribute("data-cuelume-theme");
+  played(1, click); // release uses the theme captured on press
+  detach();
+  assert.equal(played(1, click), gainOf("tap")); // outer catalog has no such cue
 
   // bind() hands back its undo. A root stays bound until every caller has let go, an undo counts once,
   // and the root can be bound again afterwards.
@@ -2319,4 +2272,56 @@ test("a context reading running with its clock stopped is closed and replaced on
   assert.ok(made[0].closed);
   play("tap");
   assert.equal(made.length, 2);
+});
+
+test("muting a player while waking preserves the other player's pending play", async context => {
+  context.after(restoreGlobals);
+  const audio = wakingContext();
+  setGlobal("setTimeout", () => 0);
+  setGlobal("window", { AudioContext: audio.Waking });
+  const { createPlayback } = await import("../dist/audio/engine.js?scoped-wake");
+  const first = createPlayback([]);
+  const second = createPlayback([]);
+  first.play();
+  second.play();
+  second.setEnabled(false);
+  await audio.wake();
+  assert.ok(audio.log.sources.length > 0);
+});
+
+test("the first press on a replacement context keeps its release", async context => {
+  context.after(restoreGlobals);
+  const { Context, log } = recordingContext();
+  let last;
+  class Device extends Context {
+    constructor() {
+      super();
+      last = this;
+    }
+  }
+  setGlobal("setTimeout", () => 0);
+  setGlobal("window", { AudioContext: Device });
+  const { play, press, release } = await import("../dist/audio/engine.js?replacement-press");
+  play();
+  last.state = "closed";
+  press("tap", { theme: "press" });
+  const count = log.sources.length;
+  release("tap");
+  assert.ok(log.sources.length > count);
+});
+
+test("custom names containing key codes cannot consume a keyboard release", async context => {
+  context.after(restoreGlobals);
+  const { Context, log } = recordingContext();
+  setGlobal("setTimeout", () => 0);
+  setGlobal("window", { AudioContext: Context });
+  const { definePack, knock } = await import("cuelume/authoring");
+  const { createPlayback } = await import("../dist/audio/engine.js?key-collision");
+  const cue = { masterGain: 1, layers: [knock(400, 0.1, 0.2)], release: [knock(300, 0.1, 0.2)] };
+  const player = createPlayback([definePack({ name: "keys", sounds: { ping: cue, "ping:KeyA": cue } })]);
+  player.setTheme("keys");
+  player.playInContext("ping", {}, {}, "press", "KeyA");
+  player.play("ping:KeyA");
+  player.playInContext("ping", {}, {}, "release", "KeyA");
+  assert.equal(log.sources.length, 4);
 });

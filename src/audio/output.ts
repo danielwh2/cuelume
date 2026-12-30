@@ -22,17 +22,17 @@ export type OutputBus = { output: GainNode; room: AudioNode; noise: AudioBuffer 
 const SILENCE_FADE = 0.015;
 
 /**
- * Fades every voice sounding on `bus`, for a mute that should be heard at once.
+ * Fades every voice in the supplied set, for a mute that should be heard at once.
  * ponytail: the room's own tail, a quarter of a second and 22 dB down, rings out; gate its return if that is ever heard
  */
-export function silence(context: AudioContext, bus: OutputBus): void {
+export function silence(context: AudioContext, live: Set<GainNode>): void {
   const now = context.currentTime;
-  for (const { gain } of bus.live) {
+  for (const { gain } of live) {
     gain.cancelScheduledValues(now);
     gain.setValueAtTime(gain.value, now);
     gain.linearRampToValueAtTime(0, now + SILENCE_FADE);
   }
-  bus.live.clear();
+  live.clear();
 }
 
 const NOISE_SEED = 1;
